@@ -1,165 +1,161 @@
-//propagate.cpp
-#include <complex>
+// propagate.cpp  –  Kokkos translation
+#include <Kokkos_Core.hpp>
+#include <Kokkos_Complex.hpp>
 #include <cmath>
-#include <fstream>
 #include <iomanip>
 #include <iostream>
-#include <vector>
-#include <chrono>
 #include "propagate.hpp"
 
-using cxd   = std::complex<double>;
-//–––––––––––––– helpers ––––––––––––––
-double l2norm(const std::vector<cxd>& v){
-    double s = 0.0;
-    for(int i = 0; i < v.size(); i++) s+= std::norm(v[i]);
-    return std::sqrt(s);
-}
+using cxd = Kokkos::complex<double>;
 
-//–––––––– physical constants
-constexpr double au_time_fs = 0.02418884326505;// 1 a.u. time  in fs
-constexpr double I0_Wpcm2   = 3.50944506e16;
 
-//–––––––– pulse shape
-double laser_pulse(double t_au,double I_Wpcm2, double T_au, double omega){
-    double F0 = std::sqrt(I_Wpcm2/I0_Wpcm2);
-    double A0 = F0/omega;
-    double x = t_au/T_au;
-    return A0*std::exp(-x*x)*std::cos(omega*t_au);
-}
 
-//–––––––– H·C
-std::vector<cxd> H_times_C(const std::vector<double>& E,
-                const std::vector<std::vector<double> >& D,const std::vector<cxd>& C,
-                double t,double I_Wpcm2,double T, double omega){
-    const size_t N = E.size();
-    std::vector<cxd> result(N, cxd{0.0, 0.0});
-    double A = laser_pulse(t, I_Wpcm2, T, omega);
-
-    for(size_t j = 0; j < N; ++j){
-        result[j] += C[j] * E[j]; // diagonal
-        for(size_t k = 0; k < N; ++k){
-            if(D[j][k] == 0.0) continue;
-            cxd Vjk = cxd{0.0, (E[j] - E[k]) * D[j][k] * A};
-            result[j] += Vjk * C[k];
-        }
-    }
-    return result;
-}
-
-//–––––––– single Taylor step
-std::vector<cxd> propagate_step(const std::vector<double>& E,
-                    const std::vector<std::vector<double> >& D,
-                    const std::vector<cxd>&   C,
-                    double                    t,
-                    double                    dt,
-                    double                    I_Wpcm2,
-                    double                    T,
-                    double                    omega,
-                    double                    tol = 1e-12,
-                    int                       max_order = 100)
+// ── l2 norm  (parallel reduce) ────────────────────────────────
+double l2norm(const ViewCxd1D& v)
 {
-    cxd minus_i_dt{0.0, -dt};
-    std::vector<cxd> Cnext = C;
+    double sum = 0.0;
+    const int N = static_cast<int>(v.extent(0));
+    Kokkos::parallel_reduce("l2norm", N,
+        KOKKOS_LAMBDA(const int i, double& lsum) {
+            // |v_i|^2  =  re^2 + im^2
+            lsum += v(i).real() * v(i).real() + v(i).imag() * v(i).imag();
+        }, sum);
+    return std::sqrt(sum);
+}
 
-    std::vector<cxd> HtC = H_times_C(E, D, C, t, I_Wpcm2, T, omega);
-    std::vector<cxd> term(HtC.size(), cxd{0.0, 0.0});
-    for(int k = 0; k < HtC.size(); k++){
-        term[k] = minus_i_dt*HtC[k];
-    }
+// ── pulse shape (device-callable) ─────────────────────────────
+KOKKOS_INLINE_FUNCTION
+double laser_pulse(double t_au, double I_Wpcm2, double T_au, double omega)
+{
+    double F0 = Kokkos::sqrt(I_Wpcm2 / I0_Wpcm2);
+    double A0 = F0 / omega;
+    double x  = t_au / T_au;
+    return A0 * Kokkos::exp(-x * x) * Kokkos::cos(omega * t_au);
+}
+
+// ── H·C  (parallel over rows j) ──────────────────────────────
+//
+//   result_j = E_j * C_j  +  sum_k  i*(E_j-E_k)*D_jk*A(t) * C_k
+//
+void H_times_C(const ViewDouble1D& E,
+               const ViewDouble2D& D,
+               const ViewCxd1D&    C,
+               const ViewCxd1D&    result,
+               double t, double I_Wpcm2, double T, double omega)
+{
+    const int N = static_cast<int>(E.extent(0));
+
+    Kokkos::parallel_for("H_times_C", N,
+        KOKKOS_LAMBDA(const int j) {
+            const double A = laser_pulse(t, I_Wpcm2, T, omega);
+            cxd acc = C(j) * E(j);              // diagonal part
+
+            for (int k = 0; k < N; ++k) {
+                if (D(j, k) == 0.0) continue;
+                cxd Vjk(0.0, (E(j) - E(k)) * D(j, k) * A);
+                acc += Vjk * C(k);
+            }
+            result(j) = acc;
+        });
+    // implicit fence at end of parallel_for with default exec space
+}
+
+// ── single Taylor step ────────────────────────────────────────
+//
+//  C(t+dt) ≈ Σ_{n=0}^{max}  (-i H dt)^n / n!  · C(t)
+//
+void propagate_step(const ViewDouble1D& E,
+                    const ViewDouble2D& D,
+                    const ViewCxd1D&    C,       // in
+                    const ViewCxd1D&    Cnext,   // out
+                    double t, double dt,
+                    double I_Wpcm2, double T, double omega,
+                    double tol = 1e-12, int max_order = 100)
+{
+    const int N = static_cast<int>(E.extent(0));
+    const cxd minus_i_dt(0.0, -dt);
+
+    // Cnext = C  (copy)
+    Kokkos::deep_copy(Cnext, C);
+
+    // scratch views
+    ViewCxd1D term("term", N);
+    ViewCxd1D HtC("HtC",  N);
+
+    // term_1 = (-i dt) * H * C
+    H_times_C(E, D, C, HtC, t, I_Wpcm2, T, omega);
+
+    Kokkos::parallel_for("init_term", N,
+        KOKKOS_LAMBDA(const int k) {
+            term(k) = minus_i_dt * HtC(k);
+        });
 
     int n = 1;
-    while(l2norm(term) > tol * l2norm(Cnext) && n < max_order)
+    while (l2norm(term) > tol * l2norm(Cnext) && n < max_order)
     {
-        for(int i = 0; i < Cnext.size(); ++i) Cnext[i] += term[i];
-        std::vector<cxd> HtC_t = H_times_C(E, D, term, t, I_Wpcm2, T, omega);
-        for(int k = 0; k < HtC_t.size(); k++){
-            term[k] = ( minus_i_dt/double(n + 1) )*HtC_t[k];
-        }
+        // Cnext += term
+        Kokkos::parallel_for("accum", N,
+            KOKKOS_LAMBDA(const int i) { Cnext(i) += term(i); });
+
+        // HtC = H * term
+        H_times_C(E, D, term, HtC, t, I_Wpcm2, T, omega);
+
+        const double inv = 1.0 / static_cast<double>(n + 1);
+        Kokkos::parallel_for("next_term", N,
+            KOKKOS_LAMBDA(const int k) {
+                term(k) = (minus_i_dt * inv) * HtC(k);
+            });
+
         ++n;
     }
-    for(int i = 0; i < Cnext.size(); ++i) Cnext[i] += term[i];
-    //std::cout<<"Taylor expansion terminated at order n = "<<n<<std::endl;
-    return Cnext;
+    // final accumulation
+    Kokkos::parallel_for("final_accum", N,
+        KOKKOS_LAMBDA(const int i) { Cnext(i) += term(i); });
 }
 
-//–––––––– full propagation loop
-std::vector<cxd> run_propagation(const std::vector<double>& E,
-                     const std::vector<std::vector<double> >& D,
-                     double                    I_Wpcm2,
-                     double                    omega,
-                     double                    T_au,
-                     double                    dt,
-                     double                    t_start,
-                     double                    t_final)
+// ── full propagation loop ─────────────────────────────────────
+ViewCxd1D run_propagation(const ViewDouble1D& E,
+                          const ViewDouble2D& D,
+                          double I_Wpcm2, double omega,
+                          double T_au,    double dt,
+                          double t_start, double t_final)
 {
-    const int N = E.size();
-    std::vector<cxd> C(N, cxd{0.0, 0.0});
-    C[0] = 1.0; // ground state; C[1]=1.0 is excited state
+    const int N = static_cast<int>(E.extent(0));
+
+    ViewCxd1D C("C", N);
+    ViewCxd1D Cnext("Cnext", N);
+
+    // Initialise: ground state  C[0] = 1
+    Kokkos::deep_copy(C, cxd(0.0, 0.0));
+    auto h_C = Kokkos::create_mirror_view(C);
+    h_C(0) = cxd(1.0, 0.0);
+    Kokkos::deep_copy(C, h_C);
 
     std::cout << std::fixed << std::setprecision(10);
-    int step = 0;
-    double t = t_start;
-    while(t < t_final){
-        if(step % 100 == 0)
-            std::cout<<"t = "<<t*au_time_fs<<" fs   |C|² = " <<l2norm(C)*l2norm(C)<<std::endl;
+    int    step = 0;
+    double t    = t_start;
 
-        std::vector<cxd> Cnext = propagate_step(E, D, C, t, dt, I_Wpcm2, T_au, omega);
+    while (t < t_final) {
+        if (step % 100 == 0) {
+            double nrm = l2norm(C);
+            std::cout << "t = " << t * au_time_fs
+                      << " fs   |C|² = " << nrm * nrm << std::endl;
+        }
+
+        propagate_step(E, D, C, Cnext, t, dt, I_Wpcm2, T_au, omega);
 
         double norm = l2norm(Cnext);
-        if(std::abs(norm - 1.0) > 1e-6) std::cerr<<"Warning: |C| drift = "<<norm<<" at t = "<<t<<std::endl;
+        if (std::abs(norm - 1.0) > 1e-6)
+            std::cerr << "Warning: |C| drift = " << norm
+                      << " at t = " << t << std::endl;
 
-        C.swap(Cnext);//C = std::move(Cnext);
+        // swap C <-> Cnext
+        ViewCxd1D tmp = C;
+        C     = Cnext;
+        Cnext = tmp;
+
         t += dt;
         ++step;
     }
     return C;
-}
-
-//–––––––––––––––––––– main
-int main(){
-
-    std::cout<<"1. initialization...\n";
-
-    auto t_start = std::chrono::high_resolution_clock::now();
-    //locations & filenames
-    const std::string eigen_file  = "../helium/eigenvalues_2000_2_5.dat";
-    const std::string dipole_file = "../helium/Integraldipole_2000_2_5.dat";
-
-    //read data
-    int l_max = 0;
-    size_t len_E = 0;
-    auto E = read_energies(eigen_file, l_max, len_E);
-    auto D = read_dipoles(dipole_file, E.size());
-
-    //laser / propagation parameters
-    const double I_Wpcm2 = 1.0e12;                     //intensity
-    const double omega   = 1.5;                       //freq. (a.u.)
-    const double T_au    = 2.0/au_time_fs;           //3 fs
-    const double dt      = 0.1;                     //time step
-    const double t0      = -3.0 * T_au;            //start time
-    const double tf      = 3.0 * T_au;            //stop time
-
-    auto t_end_ini = std::chrono::high_resolution_clock::now();
-    std::chrono::duration<double> elapsed_ini = t_end_ini - t_start;
-    std::cout<<"              took "<<elapsed_ini.count()/60.0<<" mins.\n";
-
-    auto t_start_exe = std::chrono::high_resolution_clock::now();
-    std::cout<<"2. execution...\n";
-    std::vector<cxd> C_final = run_propagation(E, D,I_Wpcm2, omega, T_au,dt, t0, tf);
-
-    auto t_end_exe = std::chrono::high_resolution_clock::now();
-    std::chrono::duration<double> elapsed_exe = t_end_exe - t_start_exe;
-    std::cout<<"Execution took "<<elapsed_exe.count()/60.0<<" mins.\n";
-
-    std::cout<<"3. post-processing...\n";
-    //Write the spectrum
-    spectrum::write_spectrum(E,len_E,l_max,C_final,/*e_up*/E.back(),/*grid spacing dE*/0.0025); 
-
-    auto t_end = std::chrono::high_resolution_clock::now();
-    std::chrono::duration<double> elapsed = t_end - t_start;
-    std::cout<<"4. done! running took "<<elapsed.count()/60.0<<" mins.\n";
-
-
-    return 0;
 }
